@@ -707,28 +707,24 @@ def test_classify_worker_exit_recognizes_rate_limit_sentinel(kanban_home):
     assert _kb._classify_worker_exit(pid + 1) == ("nonzero_exit", 1)
 
 
-def test_rate_limit_exit_requeues_without_counting_failure(
+def test_rate_limit_exit_retries_then_holds_with_visible_reason(
     kanban_home, monkeypatch,
 ):
-    """A rate-limit sentinel exit releases the task to ``ready`` and leaves
-    ``consecutive_failures`` untouched — the breaker must never trip on a
-    transient throttle, even across many quota-wall hits."""
+    """Rate-limit sentinel exits are retried without counting generic
+    failures, but they are bounded: after the configured number of 429 hits,
+    the dispatcher holds the task visibly instead of bouncing forever."""
     import hermes_cli.kanban_db as _kb
 
     monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_MAX_RETRIES", "3")
 
     with kb.connect() as conn:
         host = _kb._claimer_id().split(":", 1)[0]
         tid = kb.create_task(conn, title="rl", assignee="a")
 
-        # Simulate FAR more quota-wall hits than DEFAULT_FAILURE_LIMIT (2).
-        # If any of these counted as a failure the task would be blocked.
-        for i in range(6):
+        for i in range(3):
             pid = 70000 + i
-            # Claim to open a real run (so detect_crashed_workers can close
-            # it with a rate_limited outcome), then point the claim at this
-            # host + a dead pid so the crash path acts on it.
             kb.claim_task(conn, tid, claimer=f"{host}:w{i}")
             conn.execute(
                 "UPDATE tasks SET worker_pid=?, consecutive_failures=? "
@@ -741,32 +737,130 @@ def test_rate_limit_exit_requeues_without_counting_failure(
             )
 
             crashed = kb.detect_crashed_workers(conn)
-            # Rate-limited requeues are NOT crashes.
             assert tid not in crashed
             rl = getattr(_kb.detect_crashed_workers, "_last_rate_limited", [])
             assert tid in rl
 
             task = kb.get_task(conn, tid)
-            assert task.status == "ready", (
-                f"hit {i}: should requeue ready, got {task.status}"
-            )
-            assert task.consecutive_failures == 0, (
-                f"hit {i}: rate-limit must not count a failure, "
-                f"got {task.consecutive_failures}"
-            )
+            if i < 2:
+                assert task.status == "ready"
+                assert task.consecutive_failures == 0
+            else:
+                assert task.status == "blocked"
+                assert task.consecutive_failures == 0
+                assert task.last_failure_error
+                assert "rate limit retries exhausted" in task.last_failure_error
 
-        # Last failure error stamped so the respawn guard recognizes the
-        # quota wall.
-        assert task.last_failure_error and "rate-limited" in task.last_failure_error
-
-        # A ``rate_limited`` run outcome was recorded (not ``crashed``).
         outcomes = [
             r["outcome"] for r in conn.execute(
                 "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
             ).fetchall()
         ]
-        assert "rate_limited" in outcomes
+        assert outcomes.count("rate_limited") == 3
         assert "crashed" not in outcomes
+        events = [
+            (r["kind"], r["payload"]) for r in conn.execute(
+                "SELECT kind, payload FROM task_events WHERE task_id=?", (tid,),
+            ).fetchall()
+        ]
+        assert any(kind == "gave_up" and "rate_limit" in (payload or "") for kind, payload in events)
+
+
+def test_dispatch_rate_limit_backoff_then_retry_completes_without_manual_kick(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
+    """A worker 429 is handled by dispatcher ticks alone: detect the
+    sentinel exit, log a bounded backoff, skip early respawn, then retry and
+    let the stage complete once the backoff window has elapsed."""
+    import hermes_cli.kanban_db as _kb
+
+    now = [10_000_000]
+    monkeypatch.setattr(_kb.time, "time", lambda: now[0])
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "10")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_MAX_COOLDOWN_SECONDS", "60")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_MAX_RETRIES", "3")
+
+    spawned: list[int] = []
+
+    def fake_spawn(task, workspace):
+        pid = 81000 + len(spawned)
+        spawned.append(pid)
+        if len(spawned) == 2:
+            kb.complete_task(conn, task.id, result="completed after autonomous retry")
+        return pid
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="rl-once", assignee="alice")
+
+        first = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert first.spawned and spawned == [81000]
+        assert kb.get_task(conn, tid).status == "running"
+
+        _kb._record_worker_exit(81000, _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+        now[0] += 1
+        early = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert tid in early.rate_limited
+        assert (tid, "rate_limit_cooldown") in early.respawn_guarded
+        assert spawned == [81000]
+        assert kb.get_task(conn, tid).status == "ready"
+
+        delay = _kb._rate_limit_backoff_seconds(tid, 1)
+        now[0] += delay + 1
+        retry = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert retry.spawned and spawned == [81000, 81001]
+        task = kb.get_task(conn, tid)
+        assert task.status == "done"
+        assert task.result == "completed after autonomous retry"
+
+        event_kinds = [
+            r["kind"] for r in conn.execute(
+                "SELECT kind FROM task_events WHERE task_id=?", (tid,),
+            ).fetchall()
+        ]
+        assert "rate_limit_retry_scheduled" in event_kinds
+
+
+def test_dispatch_exhausted_rate_limits_hold_and_rerun_does_not_double_spawn(
+    kanban_home, monkeypatch, all_assignees_spawnable,
+):
+    """Exhausted 429 retries become a visible hold. A later dispatcher
+    tick resumes from durable state and does not spawn a duplicate worker."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_MAX_RETRIES", "2")
+
+    spawned: list[int] = []
+
+    def fake_spawn(task, workspace):
+        pid = 82000 + len(spawned)
+        spawned.append(pid)
+        return pid
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="rl-exhaust", assignee="alice")
+
+        kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        _kb._record_worker_exit(spawned[-1], _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+        kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert spawned == [82000, 82001]
+
+        _kb._record_worker_exit(spawned[-1], _exited_status(_kb.KANBAN_RATE_LIMIT_EXIT_CODE))
+        held = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert tid in held.rate_limited
+        task = kb.get_task(conn, tid)
+        assert task.status == "blocked"
+        assert task.last_failure_error and "rate limit retries exhausted" in task.last_failure_error
+        assert spawned == [82000, 82001]
+
+        rerun = kb.dispatch_once(conn, spawn_fn=fake_spawn)
+        assert not rerun.spawned
+        assert spawned == [82000, 82001]
+        assert kb.get_task(conn, tid).status == "blocked"
 
 
 def test_real_crash_still_counts_and_trips_breaker(kanban_home, monkeypatch):

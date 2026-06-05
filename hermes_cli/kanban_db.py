@@ -184,7 +184,7 @@ def _resolve_crash_grace_seconds() -> int:
 
 
 def _resolve_rate_limit_cooldown_seconds() -> int:
-    """Return the rate-limit requeue cooldown in seconds.
+    """Return the base rate-limit requeue cooldown in seconds.
 
     Reads ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS`` from the environment;
     falls back to ``DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS`` when absent, empty,
@@ -203,6 +203,60 @@ def _resolve_rate_limit_cooldown_seconds() -> int:
         if parsed >= 0:
             return parsed
     return DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
+
+
+def _resolve_rate_limit_max_retries() -> int:
+    """Return max provider-rate-limit hits before holding the task.
+
+    This is separate from ``consecutive_failures`` because a 429 is not task
+    failure, but it still must be bounded so autonomous stages do not bounce
+    forever or disappear from operator attention.
+    """
+    raw = os.environ.get("HERMES_KANBAN_RATE_LIMIT_MAX_RETRIES", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = 0
+        if parsed > 0:
+            return parsed
+    return DEFAULT_RATE_LIMIT_MAX_RETRIES
+
+
+def _resolve_rate_limit_max_cooldown_seconds() -> int:
+    """Return cap for exponential rate-limit backoff delays."""
+    raw = os.environ.get("HERMES_KANBAN_RATE_LIMIT_MAX_COOLDOWN_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+        except ValueError:
+            parsed = -1
+        if parsed >= 0:
+            return parsed
+    return DEFAULT_RATE_LIMIT_MAX_COOLDOWN_SECONDS
+
+
+def _rate_limit_backoff_seconds(task_id: str, attempt_count: int) -> int:
+    """Exponential backoff with deterministic per-task jitter.
+
+    ``attempt_count`` is the number of already-recorded ``rate_limited`` runs
+    for the task. Attempt 1 waits roughly the base cooldown, attempt 2 roughly
+    2x, etc., capped by ``HERMES_KANBAN_RATE_LIMIT_MAX_COOLDOWN_SECONDS``.
+    Jitter is deterministic from task id + attempt so dispatcher restarts keep
+    the same durable schedule instead of drifting or double-spawning.
+    """
+    base = _resolve_rate_limit_cooldown_seconds()
+    if base <= 0:
+        return 0
+    attempt = max(1, int(attempt_count))
+    max_delay = _resolve_rate_limit_max_cooldown_seconds()
+    delay = base * (2 ** (attempt - 1))
+    if max_delay > 0:
+        delay = min(delay, max_delay)
+    jitter_span = max(1, int(delay * 0.25))
+    digest = hashlib.sha256(f"{task_id}:{attempt}".encode("utf-8")).hexdigest()
+    jitter = int(digest[:8], 16) % (jitter_span + 1)
+    return int(delay + jitter)
 
 
 # Worker-context caps so build_worker_context() stays bounded on
@@ -4760,6 +4814,9 @@ _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
 # without thrashing. Overridable via ``HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS``
 # for operators who want a tighter/looser probe cadence.
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
+# Bound autonomous 429 recovery: retry a few spaced probes, then hold visibly.
+DEFAULT_RATE_LIMIT_MAX_RETRIES = 3
+DEFAULT_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 30 * 60
 
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
@@ -5378,6 +5435,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     """
     crashed: list[str] = []
     rate_limited: list[str] = []
+    rate_limit_blocked: list[str] = []
     # Per-crash details collected inside the main txn, used after it
     # closes to run ``_record_task_failure`` (which needs its own
     # write_txn so can't nest). ``protocol_violation`` flags the
@@ -5487,11 +5545,55 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     # recognizes this as a quota blocker and defers the
                     # respawn until the window clears — WITHOUT touching
                     # ``consecutive_failures`` (that's the whole point: no
-                    # breaker trip on a throttle).
-                    conn.execute(
-                        "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
-                        (error_text[:500], row["id"]),
-                    )
+                    # generic breaker trip on a throttle). Rate-limit retries
+                    # are still bounded separately; when exhausted, hold the
+                    # task visibly in ``blocked`` with a gave_up event so it
+                    # cannot silently bounce forever.
+                    attempts = int(conn.execute(
+                        "SELECT COUNT(*) FROM task_runs "
+                        "WHERE task_id = ? AND outcome = 'rate_limited'",
+                        (row["id"],),
+                    ).fetchone()[0])
+                    max_attempts = _resolve_rate_limit_max_retries()
+                    if attempts >= max_attempts:
+                        hold_error = (
+                            f"rate limit retries exhausted after {attempts} "
+                            f"attempts (max {max_attempts}); holding for operator attention"
+                        )
+                        conn.execute(
+                            "UPDATE tasks SET status = 'blocked', "
+                            "claim_lock = NULL, claim_expires = NULL, "
+                            "worker_pid = NULL, last_failure_error = ? "
+                            "WHERE id = ?",
+                            (hold_error[:500], row["id"]),
+                        )
+                        _append_event(
+                            conn, row["id"], "gave_up",
+                            {
+                                "trigger_outcome": "rate_limited",
+                                "attempts": attempts,
+                                "effective_limit": max_attempts,
+                                "limit_source": "rate_limit_max_retries",
+                                "error": hold_error[:500],
+                            },
+                            run_id=run_id,
+                        )
+                        rate_limit_blocked.append(row["id"])
+                    else:
+                        next_delay = _rate_limit_backoff_seconds(row["id"], attempts)
+                        conn.execute(
+                            "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                            (error_text[:500], row["id"]),
+                        )
+                        _append_event(
+                            conn, row["id"], "rate_limit_retry_scheduled",
+                            {
+                                "attempts": attempts,
+                                "max_attempts": max_attempts,
+                                "backoff_seconds": next_delay,
+                            },
+                            run_id=run_id,
+                        )
                     rate_limited.append(row["id"])
                 else:
                     crashed.append(row["id"])
@@ -5533,6 +5635,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
             )
             if tripped:
                 auto_blocked.append(tid)
+    if rate_limit_blocked:
+        auto_blocked.extend(rate_limit_blocked)
     # Stash auto-blocked ids on the function for the dispatch loop to pick up.
     # Keeps the public return type (``list[str]``) stable for direct callers
     # and tests that destructure the result; ``dispatch_once`` reads this
@@ -5824,7 +5928,6 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     #    We look at the LATEST run only (ORDER BY ended_at DESC LIMIT 1): if a
     #    newer crash/completion superseded the rate-limit run, this guard
     #    no longer applies and the normal paths take over.
-    rl_cooldown = _resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
         "SELECT outcome, ended_at FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
@@ -5835,19 +5938,26 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
         latest_run is not None
         and latest_run["outcome"] == "rate_limited"
     ):
-        if rl_cooldown <= 0:
+        attempts = int(conn.execute(
+            "SELECT COUNT(*) FROM task_runs "
+            "WHERE task_id = ? AND outcome = 'rate_limited'",
+            (task_id,),
+        ).fetchone()[0])
+        max_attempts = _resolve_rate_limit_max_retries()
+        if attempts >= max_attempts:
+            return "rate_limit_exhausted"
+        delay = _rate_limit_backoff_seconds(task_id, attempts)
+        if delay <= 0:
             # Cooldown disabled — respawn immediately, and skip the
             # blocker_auth regex so the stamped rate-limit text doesn't
             # re-trap the task.
             return None
         ended_at = latest_run["ended_at"]
-        if ended_at is not None and (now - int(ended_at)) < rl_cooldown:
+        if ended_at is not None and (now - int(ended_at)) < delay:
             return "rate_limit_cooldown"
         # Cooldown elapsed — allow the respawn. Return early so the
         # blocker_auth check below doesn't catch the rate-limit text we
-        # stamped on the task; this path intentionally retries forever
-        # (cheaply, spaced by the cooldown) until quota returns or a real
-        # crash/completion supersedes it.
+        # stamped on the task.
         return None
 
     # 2. Quota / auth blocker: retrying immediately will not help.
@@ -6168,11 +6278,41 @@ def dispatch_once(
         # blocks via the normal path rather than on first occurrence.
         guard_reason = check_respawn_guard(conn, row["id"])
         if guard_reason is not None:
+            if guard_reason == "rate_limit_exhausted" and not dry_run:
+                with write_txn(conn):
+                    attempts = int(conn.execute(
+                        "SELECT COUNT(*) FROM task_runs "
+                        "WHERE task_id = ? AND outcome = 'rate_limited'",
+                        (row["id"],),
+                    ).fetchone()[0])
+                    max_attempts = _resolve_rate_limit_max_retries()
+                    hold_error = (
+                        f"rate limit retries exhausted after {attempts} "
+                        f"attempts (max {max_attempts}); holding for operator attention"
+                    )
+                    conn.execute(
+                        "UPDATE tasks SET status = 'blocked', "
+                        "claim_lock = NULL, claim_expires = NULL, "
+                        "worker_pid = NULL, last_failure_error = ? "
+                        "WHERE id = ? AND status = 'ready'",
+                        (hold_error[:500], row["id"]),
+                    )
+                    _append_event(
+                        conn, row["id"], "gave_up",
+                        {
+                            "trigger_outcome": "rate_limited",
+                            "attempts": attempts,
+                            "effective_limit": max_attempts,
+                            "limit_source": "rate_limit_max_retries",
+                            "error": hold_error[:500],
+                        },
+                    )
+                result.auto_blocked.append(row["id"])
             result.respawn_guarded.append((row["id"], guard_reason))
             # Emit an event so operators can see why the task was
             # skipped when reading `hermes kanban tail` — without
             # this the task appears stuck in ready with no diagnosis.
-            if not dry_run:
+            if not dry_run and guard_reason != "rate_limit_exhausted":
                 with write_txn(conn):
                     _append_event(
                         conn, row["id"], "respawn_guarded",
